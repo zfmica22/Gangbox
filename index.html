@@ -138,6 +138,11 @@ const toInput = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"
 const fromInput = (s) => { const [y,m,dd] = s.split("-").map(Number); return new Date(y,m-1,dd); };
 const fmtDay = (d) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 const dayCount = (a, b) => Math.round((startOfDay(b)-startOfDay(a))/86400000)+1;
+/* Payroll week runs Wednesday -> the following Tuesday.
+   payWeekStart(d, n): start of the pay week containing d, shifted n weeks. */
+const PAY_WEEK_START_DOW = 3; // 0=Sun .. 3=Wed
+const payWeekStart = (d, n = 0) => { const x = startOfDay(d); const back = (x.getDay() - PAY_WEEK_START_DOW + 7) % 7; return addDays(x, -back + n * 7); };
+const payWeekEnd = (d, n = 0) => endOfDay(addDays(payWeekStart(d, n), 6));
 const isoToLocalInput = (iso) => { const d = new Date(iso); const p = n => String(n).padStart(2,"0"); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 const localInputToISO = (s) => new Date(s).toISOString();
 const fmtStamp = (iso) => iso ? new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "—";
@@ -386,6 +391,18 @@ function App() {
     }
     try { const m = JSON.parse(localStorage.getItem("gangbox_emp_pins") || "{}"); m[eid] = p; localStorage.setItem("gangbox_emp_pins", JSON.stringify(m)); return true; } catch { return false; }
   };
+  const clearEmpPin = async (eid) => {
+    const nm = (empById(eid) || {}).name || "that person";
+    if (IS_CLOUD) {
+      const { error } = await client.rpc("clear_employee_pin", { eid });
+      if (error) { showToast("Couldn't reset PIN: " + (error.message || "unknown error"), "err"); return false; }
+    } else {
+      try { const m = JSON.parse(localStorage.getItem("gangbox_emp_pins") || "{}"); delete m[eid]; localStorage.setItem("gangbox_emp_pins", JSON.stringify(m)); } catch { return false; }
+    }
+    if (worker === eid) signOut();
+    showToast(`${nm}'s PIN was cleared — they'll set a new one next sign-in`, "ok");
+    return true;
+  };
   const signIn = (eid) => { setWorker(eid); localStorage.setItem("gangbox_worker", eid); const e = empById(eid); showToast(`Signed in as ${e ? e.name.split(" ")[0] : "you"}`, "ok"); };
   const signOut = () => { setWorker(null); localStorage.removeItem("gangbox_worker"); showToast("Signed out", "ok"); };
   const canAct = (eid) => unlocked || worker === eid;
@@ -410,7 +427,7 @@ function App() {
         {tab === "cards" && <CardsTab data={data} now={now} empById={empById} siteById={siteById} initialEmp={cardEmp} onEdit={editEntryFields} onCreate={addMissedShift} onDelete={deleteEntry} manager={unlocked} worker={worker} />}
         {needPin && <PinGate effectivePin={effectivePin} onUnlock={unlock} onCreate={(p) => { changePin(p); unlock(); }} />}
         {!needPin && tab === "sites" && <SitesTab data={data} now={now} onAdd={addSite} />}
-        {!needPin && tab === "crew" && <CrewTab data={data} now={now} onAdd={addEmployee} trades={data.trades} onAddTrade={addTrade} onRemoveTrade={removeTrade} />}
+        {!needPin && tab === "crew" && <CrewTab data={data} now={now} onAdd={addEmployee} trades={data.trades} onAddTrade={addTrade} onRemoveTrade={removeTrade} empPinSet={empPinSet} onResetPin={clearEmpPin} />}
         {!needPin && tab === "reports" && <ReportsTab data={data} now={now} empById={empById} siteById={siteById} isCloud={IS_CLOUD} onReset={resetLocal} onLock={lock} onChangePin={changePin} />}
       </main>
       <Nav tab={tab} setTab={setTab} />
@@ -701,14 +718,16 @@ function CardsTab({ data, now, empById, siteById, initialEmp, onEdit, onCreate, 
     return <div><SectionLabel n="01">Fix a time card</SectionLabel><Empty>Sign in on the Clock tab first — then you can fix your own time here.</Empty></div>;
   }
 
-  const [preset, setPreset] = useState("14d");
+  const [preset, setPreset] = useState("payweek");
   const [cStart, setCStart] = useState(toInput(addDays(now, -6)));
   const [cEnd, setCEnd] = useState(toInput(now));
   const [groupBy, setGroupBy] = useState("day");
+  const [weekOff, setWeekOff] = useState(0);
 
   let from, to;
   if (preset === "all") { from = new Date(2000, 0, 1); to = endOfDay(now); }
   else if (preset === "custom") { from = startOfDay(fromInput(cStart)); to = endOfDay(fromInput(cEnd)); }
+  else if (preset === "payweek") { from = payWeekStart(now, weekOff); to = payWeekEnd(now, weekOff); }
   else { const days = { "7d": 7, "14d": 14, "28d": 28 }[preset] || 14; from = startOfDay(addDays(now, -(days - 1))); to = endOfDay(now); }
   if (to < from) { const t = from; from = startOfDay(to); to = endOfDay(t); }
 
@@ -719,7 +738,10 @@ function CardsTab({ data, now, empById, siteById, initialEmp, onEdit, onCreate, 
 
   const ranged = data.entries.filter(e => e.employeeId === empId && (() => { const t = new Date(e.clockIn).getTime(); return t >= from.getTime() && t <= to.getTime(); })());
   const rangeTotal = ranged.reduce((a, e) => a + hoursOf(e, now), 0);
-  const rangeLabel = preset === "all" ? "All time" : `${fmtDay(from)} – ${fmtDay(to)} · ${dayCount(from, to)} days`;
+  const payWeekName = weekOff === 0 ? "This pay week" : weekOff === -1 ? "Last pay week" : `${Math.abs(weekOff)} pay weeks ${weekOff < 0 ? "back" : "ahead"}`;
+  const rangeLabel = preset === "all" ? "All time"
+    : preset === "payweek" ? `${payWeekName} · Wed ${fmtDay(from)} – Tue ${fmtDay(to)}`
+    : `${fmtDay(from)} – ${fmtDay(to)} · ${dayCount(from, to)} days`;
 
   const groupRows = (() => {
     const m = {};
@@ -754,8 +776,18 @@ function CardsTab({ data, now, empById, siteById, initialEmp, onEdit, onCreate, 
         <>
           <div style={styles.rangeBar}>
             <div style={styles.rangeChips}>
-              {[["7d", "1 week"], ["14d", "2 weeks"], ["28d", "4 weeks"], ["all", "All"], ["custom", "Custom"]].map(([id, label]) => <button key={id} onClick={() => setPreset(id)} style={{ ...styles.rangeChip, ...(preset === id ? styles.rangeChipSel : {}) }}>{label}</button>)}
+              {[["payweek", "Pay week"], ["7d", "1 week"], ["14d", "2 weeks"], ["28d", "4 weeks"], ["all", "All"], ["custom", "Custom"]].map(([id, label]) => <button key={id} onClick={() => { setPreset(id); if (id === "payweek") setWeekOff(0); }} style={{ ...styles.rangeChip, ...(preset === id ? styles.rangeChipSel : {}) }}>{label}</button>)}
             </div>
+            {preset === "payweek" && (
+              <div style={styles.weekStep}>
+                <button style={styles.weekStepBtn} onClick={() => setWeekOff(w => w - 1)}>◀ Previous</button>
+                <div style={styles.weekStepMid}>
+                  <div style={{ fontWeight: 700, fontSize: 13 }}>{payWeekName}</div>
+                  <div style={{ fontSize: 11.5, color: T.inkSoft, marginTop: 2 }}>Wed {fmtDay(from)} – Tue {fmtDay(to)}</div>
+                </div>
+                <button style={{ ...styles.weekStepBtn, opacity: weekOff >= 0 ? 0.35 : 1 }} disabled={weekOff >= 0} onClick={() => setWeekOff(w => Math.min(0, w + 1))}>Next ▶</button>
+              </div>
+            )}
             {preset === "custom" && (
               <div style={styles.customRange}>
                 <label style={styles.dateField}><span style={styles.dateLbl}>From</span><input type="date" value={cStart} max={cEnd} onChange={(e) => setCStart(e.target.value)} style={styles.dateInput} /></label>
@@ -946,8 +978,24 @@ function SitesTab({ data, now, onAdd }) {
 }
 
 /* ===================== crew ===================== */
-function CrewTab({ data, now, onAdd, trades, onAddTrade, onRemoveTrade }) {
+function CrewTab({ data, now, onAdd, trades, onAddTrade, onRemoveTrade, empPinSet, onResetPin }) {
   const [open, setOpen] = useState(false);
+  const [pinMap, setPinMap] = useState({});
+  const [busy, setBusy] = useState(null);
+  const ids = data.employees.map(e => e.id).join(",");
+  const loadPins = async () => {
+    const out = {};
+    for (const e of data.employees) { out[e.id] = await empPinSet(e.id); }
+    setPinMap(out);
+  };
+  useEffect(() => { let dead = false; (async () => { const out = {}; for (const e of data.employees) { out[e.id] = await empPinSet(e.id); } if (!dead) setPinMap(out); })(); return () => { dead = true; }; }, [ids]);
+  const reset = async (e) => {
+    if (!confirm(`Reset ${e.name}'s PIN?\n\nTheir current PIN stops working. Next time they sign in they'll choose a new one. Their time cards are not affected.`)) return;
+    setBusy(e.id);
+    const ok = await onResetPin(e.id);
+    if (ok) setPinMap(m => ({ ...m, [e.id]: false }));
+    setBusy(null);
+  };
   const totals = {}; data.entries.forEach(e => { totals[e.employeeId] = (totals[e.employeeId] || 0) + hoursOf(e, now); });
   const active = new Set(data.entries.filter(e => !e.clockOut).map(e => e.employeeId));
   return (
@@ -961,6 +1009,11 @@ function CrewTab({ data, now, onAdd, trades, onAddTrade, onRemoveTrade }) {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
               <div><div style={{ display: "flex", alignItems: "center", gap: 8 }}>{active.has(e.id) && <span style={styles.liveDot} />}<span style={styles.cardTitle}>{e.name}</span></div><span style={{ ...styles.tradePill, marginTop: 6, display: "inline-block" }}>{e.trade}</span></div>
               <div style={{ textAlign: "right" }}><div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 20, color: T.steel, fontWeight: 600 }}>{fmtDec(totals[e.id] || 0)}</div><div style={{ fontSize: 11, color: T.inkSoft, letterSpacing: 1 }}>HOURS · ALL TIME</div></div>
+            </div>
+            <div style={styles.pinRow}>
+              <span style={pinMap[e.id] ? styles.pinSetPill : styles.pinUnsetPill}>{pinMap[e.id] ? "🔒 PIN set" : "○ No PIN yet"}</span>
+              {pinMap[e.id] && <button style={{ ...styles.lineBtn, flex: "none", padding: "8px 14px" }} disabled={busy === e.id} onClick={() => reset(e)}>{busy === e.id ? "Resetting…" : "Reset PIN"}</button>}
+              {!pinMap[e.id] && <span style={{ fontSize: 12, color: T.inkSoft, fontStyle: "italic" }}>They’ll choose one at first sign-in</span>}
             </div>
           </div>
         ))}
@@ -1204,6 +1257,12 @@ const styles = {
   groupBarFill: { height: "100%", background: T.steel, borderRadius: 4 },
   groupSubs: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 9 },
   groupSubPill: { fontSize: 11.5, color: T.inkSoft, background: "#F2F5F6", border: `1px solid ${T.line}`, borderRadius: 20, padding: "3px 9px" },
+  weekStep: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 10, background: "#fff", border: `1px solid ${T.line}`, borderRadius: 10, padding: "8px 10px" },
+  weekStepBtn: { background: "transparent", color: T.steel, border: `1px solid ${T.steelSoft}`, borderRadius: 20, padding: "7px 13px", fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap" },
+  weekStepMid: { textAlign: "center", flex: 1, minWidth: 0 },
+  pinRow: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 12, paddingTop: 12, borderTop: `1px solid ${T.line}` },
+  pinSetPill: { fontSize: 12, fontWeight: 600, color: T.active, background: T.activeSoft, borderRadius: 20, padding: "4px 11px" },
+  pinUnsetPill: { fontSize: 12, fontWeight: 600, color: T.inkSoft, background: "#F2F5F6", border: `1px solid ${T.line}`, borderRadius: 20, padding: "4px 11px" },
   main: { flex: 1, padding: "20px 16px calc(100px + env(safe-area-inset-bottom))", overflowY: "auto" },
 
   pinWrap: { display: "flex", justifyContent: "center", paddingTop: 24 },
